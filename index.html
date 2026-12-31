@@ -439,17 +439,12 @@ html, body { -webkit-text-size-adjust: 100%; }
                 </div>
 
 
-                <!--
-              EMAIL SETUP (no server required):
-              1) Replace YOUREMAIL@DOMAIN.COM below with the inbox you want to receive leads at.
-              2) FormSubmit will email you the submission. (You may need to confirm the address on first use.)
-              Docs: https://formsubmit.co/
-            -->
-                <form id="leadForm" action="https://formsubmit.co/scott@scottplan.com" method="POST">
-                    <input type="hidden" name="_subject" value="New PA Auto Estimate Lead" />
-                    <input type="hidden" name="_captcha" value="false" />
+                <!-- Quote notifications use the Policy Review server after verified SMS. -->
+                <form id="leadForm" action="https://review.717auto.com/api/quote-leads" method="POST">
+
+
                     <input type="hidden" id="hiddenEstimate" name="Estimated Premium" />
-                    <input type="hidden" name="_template" value="table" />
+
 
                     <div class="row">
                         <div>
@@ -716,7 +711,10 @@ html, body { -webkit-text-size-adjust: 100%; }
                         </div>
 
 
+                        <div class="helper_small">By requesting a verification code, you are submitting your quote request to our office, even if you do not finish phone verification.</div>
+                        <div aria-hidden="true" style="position:absolute;left:-10000px;width:1px;height:1px;overflow:hidden"><label for="quoteWebsiteTrap">Leave blank</label><input id="quoteWebsiteTrap" tabindex="-1" autocomplete="off" /></div>
                         <button type="button" class="btn" id="sendCodeBtn">Send verification code</button>
+                        <div id="quoteQueueStatus" class="helper" role="status" aria-live="polite"></div>
 
                         <button type="button" class="btn" id="resendCodeBtn" style="display:none; margin-top:10px;">
                             Resend code
@@ -753,6 +751,7 @@ html, body { -webkit-text-size-adjust: 100%; }
             </div>
 
             <div class="card" id="estimateCard" style="display:none;">
+                <div id="quoteNotificationStatus" class="helper" role="status" aria-live="polite"></div>
 
                 <h2 style="margin:0 0 8px; font-size:18px; text-align:center;">717auto.com | Ephrata Insurance</h2>
 
@@ -844,6 +843,7 @@ html, body { -webkit-text-size-adjust: 100%; }
 
   const app = initializeApp(firebaseConfig);
   const auth = getAuth(app);
+  let verifiedQuoteUser = null;
 
   // Keep state in memory + localStorage (so refresh won't lose it)
   const LS_PAYLOAD = "pendingQuotePayload";
@@ -967,8 +967,7 @@ async function verifySmsCode(code){
   const DEV_MODE =
     (window.location.protocol === "file:" ||
      window.location.hostname === "localhost" ||
-     window.location.hostname === "127.0.0.1") ||
-    (localStorage.getItem("DEV_SMS_BYPASS") === "1");
+     window.location.hostname === "127.0.0.1");
 
   const entered = String(code||"").trim();
 
@@ -980,6 +979,7 @@ async function verifySmsCode(code){
   if (!confirmationResult) throw new Error("No confirmation state");
 
   const cred = await confirmationResult.confirm(entered);
+  verifiedQuoteUser = cred?.user || null;
   const ok = !!cred?.user;
 
   if (ok) {
@@ -991,7 +991,7 @@ async function verifySmsCode(code){
 }
 
 
-  window.__SMS__ = { sendSmsCode, resendSmsCode, verifySmsCode, toE164US };
+  window.__SMS__ = { sendSmsCode, resendSmsCode, verifySmsCode, toE164US, getVerifiedToken: () => verifiedQuoteUser?.getIdToken() };
 </script>
 <script>
 /** Zip -> annual base rates (Unitrin PA private passenger auto rate pages). */
@@ -1859,6 +1859,7 @@ async function sendOrResend(isResend){
   if (!consent) { alert("Please check the box to consent to receive text messages."); return; }
 
   if (!window.__SMS__) { setStatus("❌ SMS not configured.", "bad"); return; }
+    void queueQuoteRequest();
 
   try {
     if (sendBtn) sendBtn.disabled = true;
@@ -1889,51 +1890,49 @@ async function sendOrResend(isResend){
   if (sendBtn) sendBtn.addEventListener("click", () => sendOrResend(false));
   if (resendBtn) resendBtn.addEventListener("click", () => sendOrResend(true));
 
-function submitLeadToFormSubmit(payload){
-  console.log("🚀 submitLeadToFormSubmit CALLED");
-  
-  try{
-    const form = document.getElementById("leadForm");
-    if (!form || !form.action) return;
-
-    const ensureHidden = (name, value) => {
-      let el = form.querySelector(`input[name="${name}"]`);
-      if (!el) {
-        el = document.createElement("input");
-        el.type = "hidden";
-        el.name = name;
-        form.appendChild(el);
-      }
-      el.value = String(value ?? "");
-    };
-
-    // Your computed fields
-    ensureHidden("Estimated Premium", (document.getElementById("hiddenEstimate")?.value || ""));
-    ensureHidden(
-      "Verified Phone (E.164)",
-      (window.__SMS__?.toE164US
-        ? window.__SMS__.toE164US(document.getElementById("phone")?.value || "")
-        : (document.getElementById("phone")?.value || ""))
-    );
-
- 
-
-    // FormSubmit flags (you already have these in HTML, but safe to ensure)
-    ensureHidden("_captcha", "false");
-    ensureHidden("_template", "table");
-    ensureHidden("_subject", "New PA Auto Estimate Lead");
-
-    // ✅ Real submit (no fetch). Use hidden iframe so no page navigation.
-    const prevTarget = form.target;
-    form.target = "formsubmit_iframe";
-    form.submit();
-    form.target = prevTarget || "";
-
-    console.log("✅ Form submitted to FormSubmit");
-  } catch(e){
-    console.warn("FormSubmit submit failed:", e);
-  }
+let pendingQuoteRequest = null;
+function quoteData(stage){
+  const form=document.getElementById('leadForm');
+  const phone=window.__SMS__.toE164US(document.getElementById('phone').value);
+  if(!pendingQuoteRequest || pendingQuoteRequest.phone!==phone) pendingQuoteRequest={id:crypto.randomUUID(),phone};
+  const fields=Array.from(new FormData(form).entries()).filter(([k,v])=>!k.startsWith('_') && typeof v==='string' && (stage==='verified'||!/driver.*license|licen[cs]e.*number/i.test(k)));
+  return {id:pendingQuoteRequest.id,stage,fields,trap:document.getElementById('quoteWebsiteTrap')?.value||''};
 }
+async function postQuote(data,token){
+  const headers={'Content-Type':'application/json'};if(token)headers.Authorization='Bearer '+token;
+  const result=await fetch('https://review.717auto.com/api/quote-leads',{
+    method:'POST',headers,body:JSON.stringify(data),keepalive:true,signal:AbortSignal.timeout(30000)
+  });
+  const response=await result.json();if(!result.ok||response.ok!==true)throw Error('Quote not accepted');return response;
+}
+async function queueQuoteRequest(){
+  const status=document.getElementById('quoteQueueStatus');
+  try{
+    const data=quoteData('requested');
+    await postQuote(data);
+    if(status)status.textContent='Your quote request was received. Please verify your phone to finish.';
+  }catch(e){if(status)status.textContent='We could not confirm that your quote request was saved yet. Continue with phone verification or retry sending the code.';}
+}
+async function submitQuoteNotification(){
+  const status=document.getElementById('quoteNotificationStatus');if(!status)return;
+  const show=(message,cls)=>{status.className='helper '+cls;status.textContent=message;};
+  let data;
+  try{data=quoteData('verified');}catch{show('Could not collect your quote details. Please call 717-431-3800.','bad');return;}
+  async function send(){
+    show('Phone verified. Saving your quote notification…','ok');
+    try{
+      const token=await window.__SMS__.getVerifiedToken();if(!token)throw Error('Phone verification required');
+      await postQuote(data,token);
+      show('Phone verified. Your quote request was received.','ok');
+    }catch(e){
+      show('Your estimate is ready, but we could not confirm the verified notification. Retry below or call 717-431-3800.','bad');
+      const retry=document.createElement('button');retry.type='button';retry.textContent='Retry notification';retry.onclick=()=>{retry.disabled=true;void send();};status.append(' ',retry);
+    }
+  }
+  await send();
+}
+
+
 
 
 
@@ -1970,12 +1969,7 @@ if (verifyBtn) verifyBtn.addEventListener("click", async () => {
   try {
     refreshEstimate();
 
-    const payload = window.__PENDING_QUOTE_PAYLOAD__ || (() => {
-      try { return JSON.parse(localStorage.getItem("pendingQuotePayload") || "null"); } catch(e){ return null; }
-    })();
-
-// ✅ Always send the email, even if payload is null
-submitLeadToFormSubmit(payload || {});
+void submitQuoteNotification();
 
 
 
@@ -1996,7 +1990,8 @@ setTimeout(() => {
     // Optional: show a softer warning instead of doing nothing:
     // setStatus("✅ Verified. (Note: there was a display/email step error — check console.)", "warn");
   } finally {
-    verifyBtn.disabled = false;
+    verifyBtn.disabled = true;
+    verifyBtn.textContent = "Phone verified";
   }
 });
 
@@ -2309,8 +2304,7 @@ eForCard(card); refreshEstimate(); });
 (function(){
   const isLocal = window.location.protocol === "file:"
                || window.location.hostname.includes("localhost");
-  const storageFlag = localStorage.getItem("DEV_SMS_BYPASS") === "1";
-  if(isLocal || storageFlag){
+  if(isLocal || window.location.hostname === "127.0.0.1"){
     document.getElementById("devModeBanner").style.display = "inline-block";
   }
 })();
@@ -2401,7 +2395,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
 </script>
 
-<iframe name="formsubmit_iframe" style="display:none;"></iframe>
 
 </body>
 </html>
+
